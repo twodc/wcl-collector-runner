@@ -350,7 +350,7 @@ async function collectDetail(w, job) {
 
 // ---------- 실행 ----------
 async function main() {
-  const started = Date.now();
+  let started = Date.now();
   const cfg = readJson("config.json", {});
   const maxMs = Number(process.env.MAX_RUN_MINUTES ?? cfg.maxRunMinutes ?? 8) * 60_000;
   const targets = readJson("state/targets.json", []);
@@ -365,6 +365,20 @@ async function main() {
   await w.q(`{ ${RL} }`);
   summary.pointsStart = w.rl?.pointsSpentThisHour;
   summary.limitPerHour = w.rl?.limitPerHour;
+  summary.pointsResetIn = w.rl?.pointsResetIn;
+  // WCL 포인트는 첫 사용 시점부터 1시간 단위로 다시 찬다. 정시 호출이 리셋 몇 분 전에 걸리면
+  // 남은 포인트만 쓰고 끝나 버리므로, 남은 게 절반 미만이고 리셋이 곧이면 기다렸다가 시작한다.
+  const maxWaitSec = Number(process.env.MAX_WAIT_MINUTES ?? 5) * 60;
+  const full = (w.rl?.limitPerHour ?? 0) * Number(cfg.budgetRatio ?? 0.9);
+  if (w.rl && w.budgetLeft() < full / 2 && w.rl.pointsResetIn > 0 && w.rl.pointsResetIn <= maxWaitSec) {
+    const waitSec = w.rl.pointsResetIn + 15;
+    console.log(`포인트 리셋까지 ${waitSec}초 기다려요`);
+    await sleep(waitSec * 1000);
+    await w.q(`{ ${RL} }`);
+    summary.waitedSec = waitSec;
+    summary.pointsStart = w.rl?.pointsSpentThisHour;
+    started = Date.now(); // 수집 시간은 기다린 뒤부터 센다
+  }
 
   const timeLeft = () => maxMs - (Date.now() - started);
   try {

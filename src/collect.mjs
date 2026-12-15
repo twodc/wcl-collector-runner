@@ -375,7 +375,8 @@ async function main() {
     console.log(`포인트 리셋까지 ${waitSec}초 기다려요`);
     await sleep(waitSec * 1000);
     w.rl = null; // 기다리기 전 값(소진 상태)으로 한도 검사에 걸리지 않게 비우고 다시 받는다
-    await w.q(`{ ${RL} }`);
+    try { await w.q(`{ ${RL} }`); }
+    catch (e) { if (!(e instanceof BudgetExhausted)) throw e; console.log("리셋 확인 실패, 아래 수집에서 한도를 다시 확인해요"); }
     summary.waitedSec = waitSec;
     summary.pointsStart = w.rl?.pointsSpentThisHour;
     started = Date.now(); // 수집 시간은 기다린 뒤부터 센다

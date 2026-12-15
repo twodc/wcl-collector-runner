@@ -83,6 +83,8 @@ async function getToken() {
   return (await res.json()).access_token;
 }
 
+class DbExhausted extends Error {}
+
 class Wcl {
   constructor(token, ratio) { this.token = token; this.ratio = ratio; this.rl = null; this.calls = 0; }
   budgetLeft() {
@@ -103,6 +105,8 @@ class Wcl {
     if (body?.data?.rateLimitData) this.rl = body.data.rateLimitData;
     if (body.errors?.length) {
       const msg = body.errors.map((e) => e.message).join("; ");
+      // 순위 조회는 시간당 포인트와 별도로 "database points" 한도가 있다. 이건 순위만 막고 상세는 계속 받는다
+      if (/database points/i.test(msg)) throw new DbExhausted("WCL 오류: " + msg.slice(0, 200));
       if (/rate limit|too many|points/i.test(msg)) throw new BudgetExhausted("WCL 오류: " + msg.slice(0, 200));
       throw new Error(msg);
     }
@@ -171,7 +175,7 @@ async function rankTarget(w, cfg, t, queue, seen) {
   try {
     return await rankTargetInner(w, cfg, t, queue, seen);
   } catch (e) {
-    if (e instanceof BudgetExhausted) throw e;
+    if (e instanceof BudgetExhausted || e instanceof DbExhausted) throw e;
     t.lastRankedAt = nowIso();
     t.error = e.message;
     return 0;
@@ -382,11 +386,16 @@ async function main() {
         .forEach((t, i) => slot.set(t.key, i * encs.length + encs.indexOf(e)));
     }
     const spread = (key) => slot.get(key) ?? 1e9;
+    let dbOut = false; // 순위용 database points가 바닥나면 이번 실행에서는 순위를 건너뛴다
     const refreshMs = Number(cfg.rankingsRefreshDays ?? 7) * 86_400_000;
     while (timeLeft() > 60_000 && w.budgetLeft() > 0 && process.env.MODE !== "discover") {
       // 순위: 아직 안 받은 대상을 보스·던전마다 돌아가며
       const neverRanked = targets.filter((t) => !t.lastRankedAt).sort((a, b) => spread(a.key) - spread(b.key))[0];
-      if (neverRanked) { await rankTarget(w, cfg, neverRanked, queue, seen); summary.rankings++; continue; }
+      if (neverRanked && !dbOut) {
+        try { await rankTarget(w, cfg, neverRanked, queue, seen); summary.rankings++; }
+        catch (e) { if (!(e instanceof DbExhausted)) throw e; dbOut = true; summary.dbNote = e.message; }
+        continue;
+      }
       // 상세: 모든 대상의 1위부터, 그다음 2위… 순서로. 같은 순위 안에서는 섞어서
       // 며칠만 모아도 보스·던전·전문화마다 고르게 쌓인다
       const job = queue
@@ -401,6 +410,7 @@ async function main() {
           summary.details++;
         } catch (e) {
           if (e instanceof BudgetExhausted) throw e;
+          if (e instanceof DbExhausted) throw new BudgetExhausted("상세도 database points 한도: " + e.message);
           job.attempts++;
           job.error = e.message;
           if (job.attempts >= 3) {
@@ -414,7 +424,11 @@ async function main() {
       const due = targets
         .filter((t) => Date.now() - Date.parse(t.lastRankedAt) > refreshMs)
         .sort((a, b) => Date.parse(a.lastRankedAt) - Date.parse(b.lastRankedAt))[0];
-      if (due) { await rankTarget(w, cfg, due, queue, seen); summary.rankings++; continue; }
+      if (due && !dbOut) {
+        try { await rankTarget(w, cfg, due, queue, seen); summary.rankings++; }
+        catch (e) { if (!(e instanceof DbExhausted)) throw e; dbOut = true; summary.dbNote = e.message; }
+        continue;
+      }
       summary.note = "할 일 없음";
       break;
     }

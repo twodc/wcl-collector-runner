@@ -371,7 +371,7 @@ async function main() {
   const maxWaitSec = Number(process.env.MAX_WAIT_MINUTES ?? 5) * 60;
   const full = (w.rl?.limitPerHour ?? 0) * Number(cfg.budgetRatio ?? 0.9);
   if (w.rl && w.budgetLeft() < full / 2 && w.rl.pointsResetIn > 0 && w.rl.pointsResetIn <= maxWaitSec) {
-    const waitSec = w.rl.pointsResetIn + 15;
+    const waitSec = w.rl.pointsResetIn + 3; // 여유를 크게 잡으면 매시 시작이 조금씩 밀려서 결국 5분 대기 한도를 넘는다
     console.log(`포인트 리셋까지 ${waitSec}초 기다려요`);
     await sleep(waitSec * 1000);
     w.rl = null; // 기다리기 전 값(소진 상태)으로 한도 검사에 걸리지 않게 비우고 다시 받는다

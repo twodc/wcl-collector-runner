@@ -1,10 +1,9 @@
 name: collect
 
 # 이 공개 저장소에는 코드만 있어요. 수집한 데이터는 비공개 저장소 twodc/wcl-collector 에 쌓여요.
-# 보안: 예약 실행과 수동 실행만 받고(pull_request 트리거 없음), 이 저장소에서만 돌아요.
+# 보안: 수동 실행(workflow_dispatch)만 받고(pull_request 트리거 없음), 이 저장소에서만 돌아요.
+# 매시 정각 실행은 식구 Supabase의 pg_cron이 workflow_dispatch를 호출해서 시작해요.
 on:
-  schedule:
-    - cron: "47 * * * *"   # 매시간 47분 (UTC). WCL 한도가 시간당이라 1시간 간격이 최대
   workflow_dispatch:
     inputs:
       mode:
@@ -24,7 +23,7 @@ jobs:
   collect:
     if: github.repository == 'twodc/wcl-collector-runner'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
         with:

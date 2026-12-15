@@ -1,0 +1,70 @@
+name: collect
+
+# 이 공개 저장소에는 코드만 있어요. 수집한 데이터는 비공개 저장소 twodc/wcl-collector 에 쌓여요.
+# 보안: 예약 실행과 수동 실행만 받고(pull_request 트리거 없음), 이 저장소에서만 돌아요.
+on:
+  schedule:
+    - cron: "47 * * * *"   # 매시간 47분 (UTC). WCL 한도가 시간당이라 1시간 간격이 최대
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "collect / discover (구역 다시 찾기) / seed (대상 다시 만들기)"
+        default: collect
+        type: choice
+        options: [collect, discover, seed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wcl-collect
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    if: github.repository == 'twodc/wcl-collector-runner'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check secrets
+        env:
+          HAS_ID: ${{ secrets.WCL_CLIENT_ID != '' }}
+          HAS_SECRET: ${{ secrets.WCL_CLIENT_SECRET != '' }}
+          HAS_TOKEN: ${{ secrets.DATA_REPO_TOKEN != '' }}
+        run: |
+          missing=""
+          [ "$HAS_ID" = "true" ] || missing="$missing WCL_CLIENT_ID"
+          [ "$HAS_SECRET" = "true" ] || missing="$missing WCL_CLIENT_SECRET"
+          [ "$HAS_TOKEN" = "true" ] || missing="$missing DATA_REPO_TOKEN"
+          if [ -n "$missing" ]; then echo "::error::시크릿이 비어 있어요:$missing"; exit 1; fi
+      - uses: actions/checkout@v5
+        with:
+          repository: twodc/wcl-collector
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: data-repo
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Collect
+        env:
+          WCL_CLIENT_ID: ${{ secrets.WCL_CLIENT_ID }}
+          WCL_CLIENT_SECRET: ${{ secrets.WCL_CLIENT_SECRET }}
+          DATA_DIR: data-repo
+          MODE: ${{ inputs.mode || 'collect' }}
+          MAX_RUN_MINUTES: "12"
+        run: node src/collect.mjs
+      - name: Push data to private repo
+        if: always()
+        working-directory: data-repo
+        run: |
+          git config user.name "wcl-collector[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git commit -q -m "data: $(date -u +%Y-%m-%dT%H:%MZ) (runner)"
+          git pull -q --rebase
+          git push -q
+          echo "pushed"

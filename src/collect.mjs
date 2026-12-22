@@ -5,8 +5,11 @@
 //
 // 하는 일
 //   1) 최신 확장팩의 현재 쐐기·레이드 구역을 찾아 (던전/보스 × 전문화) 대상 목록을 만든다
-//   2) 대상마다 상위 50개 랭킹을 받는다 (가벼운 데이터: 점수, 특성, 장비 요약) → data/rankings/
+//   2) 대상마다 상위 50개 랭킹을 받는다 (가벼운 데이터: 점수, 특성, 장비 요약) → RANKINGS_DIR (기본 data/rankings/)
+//      순위는 최신 것만 의미가 있어서, 실행 저장소에서는 비공개 저장소의 rankings 브랜치에 기록 없이 덮어쓴다
 //   3) 그중 상위 20개는 로그를 열어 상세 데이터를 받는다 → data/details/
+//      config.detailSpecs("직업:전문화")와 config.detailKinds("mplus","raid")에 든 것만 받는다
+//   5) 매 실행 끝에 status.json(설정, 전문화별 최신 순위 날짜, 상세 로그 수, 대기열)을 쓴다
 //      전투 정보, 페이즈 전환, 파티 구성, 랭크된 플레이어의 특성·장비, 시전(자원 포함), 자기 몸의 버프 변화
 //   4) WCL 시간당 포인트 한도의 일정 비율과 실행 시간 제한 안에서 멈추고, 다음 실행이 이어서 한다
 
@@ -22,6 +25,10 @@ const mix = (k) => parseInt(crypto.createHash("sha1").update(String(k)).digest("
 const ROOT = process.env.DATA_DIR
   ? path.resolve(process.env.DATA_DIR)
   : path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+// 순위 파일 폴더. 실행 저장소에서는 rankings 브랜치를 따로 받아 둔 폴더를 넘긴다
+const RANK_ROOT = process.env.RANKINGS_DIR
+  ? path.resolve(process.env.RANKINGS_DIR)
+  : path.join(ROOT, "data", "rankings");
 const TOKEN_URL = "https://www.warcraftlogs.com/oauth/token";
 const API_URL = "https://www.warcraftlogs.com/api/v2/client";
 const RL = "rateLimitData { limitPerHour pointsSpentThisHour pointsResetIn }";
@@ -48,6 +55,88 @@ function readLines(file) {
 function appendLine(file, obj) {
   fs.mkdirSync(path.dirname(p(file)), { recursive: true });
   fs.appendFileSync(p(file), JSON.stringify(obj) + "\n");
+}
+function writeRanking(rel, obj) {
+  const f = path.join(RANK_ROOT, rel);
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  fs.writeFileSync(f, JSON.stringify(obj, null, 1) + "\n");
+}
+// 상세 로그를 받을 전문화인지. detailSpecs가 없으면 전부 받는다
+function detailAllowed(cfg, kind, cls, spec) {
+  const kinds = cfg.detailKinds ?? ["mplus", "raid"];
+  if (!kinds.includes(kind)) return false;
+  return !Array.isArray(cfg.detailSpecs) || cfg.detailSpecs.includes(`${cls}:${spec}`);
+}
+const countKey = (kind, cls, spec) => `${kind}:${cls}:${spec}`;
+// 상세 로그 수를 전문화·모드별로 센다. 처음 한 번만 저장된 파일을 다 읽고, 이후엔 실행마다 더한다
+function loadDetailCounts() {
+  const saved = readJson("state/detail_counts.json", null);
+  if (saved) return saved;
+  const counts = {};
+  const dir = p("data/details");
+  const walk = (d) => {
+    if (!fs.existsSync(d)) return;
+    for (const f of fs.readdirSync(d)) {
+      const fp = path.join(d, f);
+      if (fs.statSync(fp).isDirectory()) { walk(fp); continue; }
+      if (!f.endsWith(".ndjson.gz")) continue;
+      for (const line of zlib.gunzipSync(fs.readFileSync(fp)).toString().split("\n")) {
+        if (!line.trim()) continue;
+        const r = JSON.parse(line);
+        const k = countKey(r.kind, r.classSlug, r.specSlug);
+        const c = (counts[k] ??= { n: 0, last: null });
+        c.n++;
+        if (!c.last || r.collectedAt > c.last) c.last = r.collectedAt;
+      }
+    }
+  };
+  walk(dir);
+  return counts;
+}
+function buildStatus(cfg, targets, queue, failed, counts, summary) {
+  const specs = new Map();
+  const get = (cls, spec) => {
+    const k = `${cls}:${spec}`;
+    if (!specs.has(k)) specs.set(k, { class: cls, spec, detail: { mplus: false, raid: false }, modes: {} });
+    return specs.get(k);
+  };
+  const mode = (s, kind) => (s.modes[kind] ??= {
+    slots: 0, rankedSlots: 0, rankingsOldest: null, rankingsNewest: null, details: 0, detailsLast: null, queue: 0,
+  });
+  for (const t of targets) {
+    const s = get(t.classSlug, t.specSlug);
+    const m = mode(s, t.kind);
+    s.detail[t.kind] = detailAllowed(cfg, t.kind, t.classSlug, t.specSlug);
+    m.slots++;
+    if (t.lastRankedAt) {
+      m.rankedSlots++;
+      if (!m.rankingsOldest || t.lastRankedAt < m.rankingsOldest) m.rankingsOldest = t.lastRankedAt;
+      if (!m.rankingsNewest || t.lastRankedAt > m.rankingsNewest) m.rankingsNewest = t.lastRankedAt;
+    }
+  }
+  for (const [k, c] of Object.entries(counts)) {
+    const [kind, cls, spec] = k.split(":");
+    const m = mode(get(cls, spec), kind);
+    m.details = c.n;
+    m.detailsLast = c.last;
+  }
+  for (const j of queue) mode(get(j.classSlug, j.specSlug), j.kind).queue++;
+  const ranked = targets.filter((t) => t.lastRankedAt).map((t) => t.lastRankedAt).sort();
+  return {
+    updatedAt: nowIso(),
+    config: {
+      detailSpecs: cfg.detailSpecs ?? null, detailKinds: cfg.detailKinds ?? ["mplus", "raid"],
+      topLight: cfg.topLight, topDetail: cfg.topDetail, rankingsRefreshDays: cfg.rankingsRefreshDays,
+      mplusZoneIds: cfg.mplusZoneIds, raidZoneIds: cfg.raidZoneIds,
+    },
+    totals: {
+      slots: targets.length, rankedSlots: ranked.length, rankingsOldest: ranked[0] ?? null,
+      rankingsNewest: ranked.at(-1) ?? null,
+      details: Object.values(counts).reduce((a, c) => a + c.n, 0), queue: queue.length, failed: failed.length,
+    },
+    lastRun: summary,
+    specs: [...specs.values()].sort((a, b) => (a.class + a.spec).localeCompare(b.class + b.spec)),
+  };
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const nowIso = () => new Date().toISOString();
@@ -215,14 +304,14 @@ async function rankTargetInner(w, cfg, t, queue, seen) {
     talents: slimTalents(r.talents),
     gear: slimGear(r.gear),
   }));
-  const file = `data/rankings/${t.kind}/${t.encounterId}/${t.classSlug}-${t.specSlug}.json`;
-  writeJson(file, {
+  writeRanking(`${t.kind}/${t.encounterId}/${t.classSlug}-${t.specSlug}.json`, {
     fetchedAt: nowIso(), kind: t.kind, zoneId: t.zoneId, encounterId: t.encounterId,
     encounterName: t.encounterName, difficulty: t.difficulty, classSlug: t.classSlug,
     specSlug: t.specSlug, metric: metric ?? "default", rankings: rows,
   });
-  // 상위 N개는 상세 수집 대기열로
-  for (const r of rows.slice(0, cfg.topDetail)) {
+  // 상위 N개는 상세 수집 대기열로 (설정한 전문화·모드만)
+  const wantDetail = detailAllowed(cfg, t.kind, t.classSlug, t.specSlug);
+  for (const r of wantDetail ? rows.slice(0, cfg.topDetail) : []) {
     if (!r.report?.code || r.report.fightID == null) continue;
     const key = `${r.report.code}:${r.report.fightID}:${r.name}`;
     if (seen.has(key) || queue.some((q) => q.key === key)) continue;
@@ -357,9 +446,17 @@ async function main() {
   const queue = readJson("state/queue.json", []);
   const seen = new Set(readLines("state/seen.txt"));
   const failed = readJson("state/failed.json", []);
+  const counts = loadDetailCounts();
+  // 설정에서 뺀 전문화·모드의 대기열은 버린다 (다시 넣으면 다음 순위 갱신 때 들어온다)
+  const queueBefore = queue.length;
+  for (let i = queue.length - 1; i >= 0; i--) {
+    const j = queue[i];
+    if (!detailAllowed(cfg, j.kind, j.classSlug, j.specSlug)) queue.splice(i, 1);
+  }
   const runId = nowIso().replace(/[:.]/g, "-");
   const details = [];
   const summary = { runId, rankings: 0, details: 0, failed: 0, note: "" };
+  if (queueBefore !== queue.length) summary.queuePruned = queueBefore - queue.length;
 
   const w = new Wcl(await getToken(), Number(cfg.budgetRatio ?? 0.9));
   await w.q(`{ ${RL} }`);
@@ -405,12 +502,19 @@ async function main() {
     let dbOut = false; // 순위용 database points가 바닥나면 이번 실행에서는 순위를 건너뛴다
     const refreshMs = Number(cfg.rankingsRefreshDays ?? 7) * 86_400_000;
     while (timeLeft() > 60_000 && w.budgetLeft() > 0 && process.env.MODE !== "discover") {
-      // 순위: 아직 안 받은 대상을 보스·던전마다 돌아가며
-      const neverRanked = targets.filter((t) => !t.lastRankedAt).sort((a, b) => spread(a.key) - spread(b.key))[0];
-      if (neverRanked && !dbOut) {
-        try { await rankTarget(w, cfg, neverRanked, queue, seen); summary.rankings++; }
-        catch (e) { if (!(e instanceof DbExhausted)) throw e; dbOut = true; summary.dbNote = e.message; }
-        continue;
+      // 순위 먼저: 아직 안 받은 대상(보스·던전마다 돌아가며), 그다음 갱신할 때가 된 대상(오래된 순).
+      // 순위는 시간당 database points 한도(약 50개)가 따로 있어서, 그게 바닥나면 남은 포인트로 상세를 받는다
+      if (!dbOut) {
+        const neverRanked = targets.filter((t) => !t.lastRankedAt).sort((a, b) => spread(a.key) - spread(b.key))[0];
+        const due = neverRanked ? null : targets
+          .filter((t) => Date.now() - Date.parse(t.lastRankedAt) > refreshMs)
+          .sort((a, b) => Date.parse(a.lastRankedAt) - Date.parse(b.lastRankedAt))[0];
+        const t = neverRanked ?? due;
+        if (t) {
+          try { await rankTarget(w, cfg, t, queue, seen); summary.rankings++; }
+          catch (e) { if (!(e instanceof DbExhausted)) throw e; dbOut = true; summary.dbNote = e.message; }
+          continue;
+        }
       }
       // 상세: 모든 대상의 1위부터, 그다음 2위… 순서로. 같은 순위 안에서는 섞어서
       // 며칠만 모아도 보스·던전·전문화마다 고르게 쌓인다
@@ -424,6 +528,9 @@ async function main() {
           seen.add(job.key);
           queue.splice(queue.indexOf(job), 1);
           summary.details++;
+          const c = (counts[countKey(job.kind, job.classSlug, job.specSlug)] ??= { n: 0, last: null });
+          c.n++;
+          c.last = rec.collectedAt ?? nowIso();
         } catch (e) {
           if (e instanceof BudgetExhausted) throw e;
           if (e instanceof DbExhausted) throw new BudgetExhausted("상세도 database points 한도: " + e.message);
@@ -437,15 +544,7 @@ async function main() {
         }
         continue;
       }
-      const due = targets
-        .filter((t) => Date.now() - Date.parse(t.lastRankedAt) > refreshMs)
-        .sort((a, b) => Date.parse(a.lastRankedAt) - Date.parse(b.lastRankedAt))[0];
-      if (due && !dbOut) {
-        try { await rankTarget(w, cfg, due, queue, seen); summary.rankings++; }
-        catch (e) { if (!(e instanceof DbExhausted)) throw e; dbOut = true; summary.dbNote = e.message; }
-        continue;
-      }
-      summary.note = "할 일 없음";
+      summary.note = dbOut ? "상세 할 일 없음 (순위는 다음 시간에 이어서)" : "할 일 없음";
       break;
     }
     if (!summary.note) summary.note = timeLeft() <= 60_000 ? "실행 시간 다 씀" : "포인트 한도 도달";
@@ -463,6 +562,7 @@ async function main() {
     writeJson("state/queue.json", queue);
     writeJson("state/failed.json", failed);
     fs.writeFileSync(p("state/seen.txt"), [...seen].sort().join("\n") + "\n");
+    writeJson("state/detail_counts.json", counts);
     summary.pointsEnd = w.rl?.pointsSpentThisHour;
     summary.calls = w.calls;
     summary.seconds = Math.round((Date.now() - started) / 1000);
@@ -470,6 +570,8 @@ async function main() {
     summary.targetsRanked = targets.filter((t) => t.lastRankedAt).length;
     summary.targets = targets.length;
     appendLine("data/runs.ndjson", summary);
+    try { writeJson("status.json", buildStatus(cfg, targets, queue, failed, counts, summary)); }
+    catch (e) { console.error("status.json 쓰기 실패: " + e.message); }
     console.log(JSON.stringify(summary, null, 2));
     if (process.env.GITHUB_STEP_SUMMARY) {
       fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, "```json\n" + JSON.stringify(summary, null, 2) + "\n```\n");

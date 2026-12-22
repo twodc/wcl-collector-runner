@@ -44,6 +44,13 @@ jobs:
           repository: twodc/wcl-collector
           token: ${{ secrets.DATA_REPO_TOKEN }}
           path: data-repo
+      # 순위는 최신본만 필요해서 별도 브랜치(rankings)에 기록 없이 덮어써요
+      - uses: actions/checkout@v5
+        with:
+          repository: twodc/wcl-collector
+          ref: rankings
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: rankings-repo
       - uses: actions/setup-node@v5
         with:
           node-version: 22
@@ -52,6 +59,7 @@ jobs:
           WCL_CLIENT_ID: ${{ secrets.WCL_CLIENT_ID }}
           WCL_CLIENT_SECRET: ${{ secrets.WCL_CLIENT_SECRET }}
           DATA_DIR: data-repo
+          RANKINGS_DIR: rankings-repo/rankings
           MODE: ${{ inputs.mode || 'collect' }}
           MAX_RUN_MINUTES: "12"
         run: node src/collect.mjs
@@ -67,3 +75,15 @@ jobs:
           git pull -q --rebase
           git push -q
           echo "pushed"
+      - name: Replace rankings branch (no history)
+        if: always()
+        working-directory: rankings-repo
+        run: |
+          git config user.name "wcl-collector[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then echo "no ranking changes"; exit 0; fi
+          git checkout -q --orphan snapshot
+          git commit -q -m "rankings snapshot $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push -q -f origin snapshot:rankings
+          echo "rankings replaced"

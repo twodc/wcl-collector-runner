@@ -7,10 +7,10 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "collect / discover (구역 다시 찾기) / seed (대상 다시 만들기)"
+        description: "collect / discover (구역 다시 찾기) / seed (대상 다시 만들기) / probe (비용 측정만, 저장 안 함)"
         default: collect
         type: choice
-        options: [collect, discover, seed]
+        options: [collect, discover, seed, probe]
 
 permissions:
   contents: read
@@ -62,7 +62,8 @@ jobs:
           RANKINGS_DIR: rankings-repo/rankings
           MODE: ${{ inputs.mode || 'collect' }}
           MAX_RUN_MINUTES: "12"
-        run: node src/collect.mjs
+        run: |
+          if [ "$MODE" = "probe" ]; then node src/probe.mjs; else node src/collect.mjs; fi
       - name: Push data to private repo
         if: always()
         working-directory: data-repo

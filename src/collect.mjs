@@ -9,6 +9,8 @@
 //      순위는 최신 것만 의미가 있어서, 실행 저장소에서는 비공개 저장소의 rankings 브랜치에 기록 없이 덮어쓴다
 //   3) 그중 상위 20개는 로그를 열어 상세 데이터를 받는다 → data/details/
 //      config.detailSpecs("직업:전문화")와 config.detailKinds("mplus","raid")에 든 것만 받는다
+//   4-1) config.combatantStats가 켜져 있으면, 순위 상위 50위가 있는 전투마다 전투 시작 정보(CombatantInfo)를 받아
+//      랭크된 플레이어 줄에 stats(주·2차 스탯), auras(음식·영약·버프)를 붙인다. 전투 하나에 모두가 들어 있어 전투 단위로 한 번만 받는다
 //   5) 매 실행 끝에 status.json(설정, 전문화별 최신 순위 날짜, 상세 로그 수, 대기열)을 쓴다
 //      전투 정보, 페이즈 전환, 파티 구성, 랭크된 플레이어의 특성·장비, 시전(자원 포함), 자기 몸의 버프 변화
 //   4) WCL 시간당 포인트 한도의 일정 비율과 실행 시간 제한 안에서 멈추고, 다음 실행이 이어서 한다
@@ -68,6 +70,117 @@ function detailAllowed(cfg, kind, cls, spec) {
   return !Array.isArray(cfg.detailSpecs) || cfg.detailSpecs.includes(`${cls}:${spec}`);
 }
 const countKey = (kind, cls, spec) => `${kind}:${cls}:${spec}`;
+
+// ---------- 전투 시작 정보(2차 스탯·오라) ----------
+const rowKey = (code, fid, name) => `${code}:${fid}:${name}`;
+const STAT_KEYS = ["strength", "agility", "stamina", "intellect", "critMelee", "critRanged", "critSpell",
+  "hasteMelee", "hasteRanged", "hasteSpell", "mastery", "versatilityDamageDone", "versatilityHealingDone",
+  "versatilityDamageReduction", "leech", "avoidance", "speed", "armor", "dodge", "parry", "block"];
+const CI_FIELDS = ["stats", "auras", "statsAt", "statsSpecID", "statsError"];
+const ci = { pending: new Map(), updates: new Map(), failed: {}, fights: 0, rows: 0 };
+function ciAddRow(cfg, rel, kind, row) {
+  if (!cfg.combatantStats) return;
+  if (row.rank > Number(cfg.combatantTop ?? 50)) return;
+  if (!row.report?.code || row.report.fightID == null || row.stats || row.statsError) return;
+  if (!row.name || row.name === "Anonymous") return;
+  const fk = `${row.report.code}:${row.report.fightID}`;
+  if ((ci.failed[fk]?.attempts ?? 0) >= 2) return;
+  let f = ci.pending.get(fk);
+  if (!f) ci.pending.set(fk, (f = { fk, code: row.report.code, fid: row.report.fightID, kind, minRank: row.rank, rows: [] }));
+  f.minRank = Math.min(f.minRank, row.rank);
+  if (!f.rows.some((r) => r.rel === rel && r.name === row.name)) f.rows.push({ rel, name: row.name, server: row.server });
+}
+function listRankingFiles() {
+  const out = [];
+  const walk = (d, rel) => {
+    if (!fs.existsSync(d)) return;
+    for (const f of fs.readdirSync(d)) {
+      const fp = path.join(d, f);
+      if (fs.statSync(fp).isDirectory()) walk(fp, rel ? `${rel}/${f}` : f);
+      else if (f.endsWith(".json")) out.push(rel ? `${rel}/${f}` : f);
+    }
+  };
+  walk(RANK_ROOT, "");
+  return out.sort();
+}
+function readRanking(rel) {
+  try { return JSON.parse(fs.readFileSync(path.join(RANK_ROOT, rel), "utf8")); } catch { return null; }
+}
+// 순위 파일 전체를 훑어 스탯이 아직 없는 줄의 전투를 대기열로
+function ciScan(cfg) {
+  if (!cfg.combatantStats) return;
+  for (const rel of listRankingFiles()) {
+    const obj = readRanking(rel);
+    for (const row of obj?.rankings ?? []) ciAddRow(cfg, rel, obj.kind, row);
+  }
+}
+const normServer = (x) => (x ?? "").replace(/[\s'-]/g, "").toLowerCase();
+async function fetchCombatants(w, f) {
+  const d = await w.q(
+    `query($code:String!,$fid:Int!){ reportData { report(code:$code) {
+        events(fightIDs:[$fid], dataType:CombatantInfo, limit:200) { data }
+        masterData { actors(type:"Player") { id name server } } } }
+      ${RL} }`,
+    { code: f.code, fid: f.fid },
+  );
+  const rep = d.reportData.report;
+  const byId = new Map((rep.masterData?.actors ?? []).map((a) => [a.id, a]));
+  const at = nowIso();
+  const put = (r, val) => {
+    let m = ci.updates.get(r.rel);
+    if (!m) ci.updates.set(r.rel, (m = new Map()));
+    m.set(rowKey(f.code, f.fid, r.name), val);
+  };
+  const matched = new Set();
+  for (const ev of rep.events?.data ?? []) {
+    const a = byId.get(ev.sourceID);
+    if (!a) continue;
+    const stats = {};
+    for (const k of STAT_KEYS) if (ev[k] != null) stats[k] = ev[k];
+    // [주문 ID, 중첩, 자기가 건 것이면 1, 이름]
+    const auras = (ev.auras ?? []).map((x) => [x.ability, x.stacks ?? 1, x.source === ev.sourceID ? 1 : 0, x.name ?? null]);
+    for (const r of f.rows) {
+      if (r.name !== a.name) continue;
+      if (r.server && a.server && normServer(r.server) !== normServer(a.server)) continue;
+      put(r, { stats, auras, statsAt: at, statsSpecID: ev.specID ?? null });
+      matched.add(r);
+      ci.rows++;
+    }
+  }
+  // 전투 안에서 못 찾은 줄은 다시 받지 않게 표시
+  for (const r of f.rows) if (!matched.has(r)) put(r, { statsError: "전투 시작 정보에서 플레이어를 못 찾음", statsAt: at });
+  ci.fights++;
+}
+// 받은 스탯을 순위 파일에 반영 (파일마다 한 번만 읽고 쓴다)
+function ciApply() {
+  for (const [rel, m] of ci.updates) {
+    const obj = readRanking(rel);
+    if (!obj) continue;
+    for (const row of obj.rankings ?? []) {
+      const u = m.get(rowKey(row.report?.code, row.report?.fightID, row.name));
+      if (u) Object.assign(row, u);
+    }
+    writeRanking(rel, obj);
+  }
+}
+// status.json용: 전문화·모드별 순위 줄 수와 스탯이 붙은 줄 수
+function ciCounts() {
+  const c = {};
+  for (const rel of listRankingFiles()) {
+    const obj = readRanking(rel);
+    if (!obj) continue;
+    const k = countKey(obj.kind, obj.classSlug, obj.specSlug);
+    const e = (c[k] ??= { rows: 0, withStats: 0, statsNewest: null });
+    for (const row of obj.rankings ?? []) {
+      e.rows++;
+      if (row.stats) {
+        e.withStats++;
+        if (!e.statsNewest || row.statsAt > e.statsNewest) e.statsNewest = row.statsAt;
+      }
+    }
+  }
+  return c;
+}
 // 상세 로그 수를 전문화·모드별로 센다. 처음 한 번만 저장된 파일을 다 읽고, 이후엔 실행마다 더한다
 function loadDetailCounts() {
   const saved = readJson("state/detail_counts.json", null);
@@ -93,7 +206,7 @@ function loadDetailCounts() {
   walk(dir);
   return counts;
 }
-function buildStatus(cfg, targets, queue, failed, counts, summary) {
+function buildStatus(cfg, targets, queue, failed, counts, summary, statCounts = {}) {
   const specs = new Map();
   const get = (cls, spec) => {
     const k = `${cls}:${spec}`;
@@ -102,6 +215,7 @@ function buildStatus(cfg, targets, queue, failed, counts, summary) {
   };
   const mode = (s, kind) => (s.modes[kind] ??= {
     slots: 0, rankedSlots: 0, rankingsOldest: null, rankingsNewest: null, details: 0, detailsLast: null, queue: 0,
+    rankRows: 0, statsRows: 0, statsNewest: null,
   });
   for (const t of targets) {
     const s = get(t.classSlug, t.specSlug);
@@ -121,18 +235,27 @@ function buildStatus(cfg, targets, queue, failed, counts, summary) {
     m.detailsLast = c.last;
   }
   for (const j of queue) mode(get(j.classSlug, j.specSlug), j.kind).queue++;
+  let rankRows = 0, statsRows = 0;
+  for (const [k, c] of Object.entries(statCounts)) {
+    const [kind, cls, spec] = k.split(":");
+    const m = mode(get(cls, spec), kind);
+    m.rankRows = c.rows; m.statsRows = c.withStats; m.statsNewest = c.statsNewest;
+    rankRows += c.rows; statsRows += c.withStats;
+  }
   const ranked = targets.filter((t) => t.lastRankedAt).map((t) => t.lastRankedAt).sort();
   return {
     updatedAt: nowIso(),
     config: {
       detailSpecs: cfg.detailSpecs ?? null, detailKinds: cfg.detailKinds ?? ["mplus", "raid"],
       topLight: cfg.topLight, topDetail: cfg.topDetail, rankingsRefreshDays: cfg.rankingsRefreshDays,
+      combatantStats: !!cfg.combatantStats, combatantTop: Number(cfg.combatantTop ?? 50),
       mplusZoneIds: cfg.mplusZoneIds, raidZoneIds: cfg.raidZoneIds,
     },
     totals: {
       slots: targets.length, rankedSlots: ranked.length, rankingsOldest: ranked[0] ?? null,
       rankingsNewest: ranked.at(-1) ?? null,
       details: Object.values(counts).reduce((a, c) => a + c.n, 0), queue: queue.length, failed: failed.length,
+      rankRows, statsRows, statsFightsPending: summary.statsPending ?? null,
     },
     lastRun: summary,
     specs: [...specs.values()].sort((a, b) => (a.class + a.spec).localeCompare(b.class + b.spec)),
@@ -304,7 +427,21 @@ async function rankTargetInner(w, cfg, t, queue, seen) {
     talents: slimTalents(r.talents),
     gear: slimGear(r.gear),
   }));
-  writeRanking(`${t.kind}/${t.encounterId}/${t.classSlug}-${t.specSlug}.json`, {
+  // 같은 전투·같은 플레이어 줄에 이미 받은 스탯이 있으면 그대로 이어 붙인다
+  const rel = `${t.kind}/${t.encounterId}/${t.classSlug}-${t.specSlug}.json`;
+  const keep = new Map();
+  for (const r of readRanking(rel)?.rankings ?? []) {
+    if (!r.stats && !r.statsError) continue;
+    const v = {};
+    for (const f of CI_FIELDS) if (r[f] !== undefined) v[f] = r[f];
+    keep.set(rowKey(r.report?.code, r.report?.fightID, r.name), v);
+  }
+  for (const row of rows) {
+    const v = keep.get(rowKey(row.report?.code, row.report?.fightID, row.name));
+    if (v) Object.assign(row, v);
+  }
+  for (const row of rows) ciAddRow(cfg, rel, t.kind, row);
+  writeRanking(rel, {
     fetchedAt: nowIso(), kind: t.kind, zoneId: t.zoneId, encounterId: t.encounterId,
     encounterName: t.encounterName, difficulty: t.difficulty, classSlug: t.classSlug,
     specSlug: t.specSlug, metric: metric ?? "default", rankings: rows,
@@ -447,6 +584,8 @@ async function main() {
   const seen = new Set(readLines("state/seen.txt"));
   const failed = readJson("state/failed.json", []);
   const counts = loadDetailCounts();
+  ci.failed = readJson("state/ci_failed.json", {});
+  ciScan(cfg);
   // 설정에서 뺀 전문화·모드의 대기열은 버린다 (다시 넣으면 다음 순위 갱신 때 들어온다)
   const queueBefore = queue.length;
   for (let i = queue.length - 1; i >= 0; i--) {
@@ -516,6 +655,24 @@ async function main() {
           continue;
         }
       }
+      // 전투 시작 정보(스탯·오라): 순위가 높은 전투부터
+      if (cfg.combatantStats && ci.pending.size) {
+        let f = null;
+        for (const x of ci.pending.values()) if (!f || x.minRank < f.minRank) f = x;
+        try {
+          await fetchCombatants(w, f);
+          ci.pending.delete(f.fk);
+          delete ci.failed[f.fk];
+        } catch (e) {
+          if (e instanceof BudgetExhausted) throw e;
+          if (e instanceof DbExhausted) throw new BudgetExhausted("전투 시작 정보도 database points 한도: " + e.message);
+          const prev = ci.failed[f.fk] ?? { attempts: 0 };
+          ci.failed[f.fk] = { attempts: prev.attempts + 1, error: e.message.slice(0, 120), at: nowIso() };
+          ci.pending.delete(f.fk); // 이번 실행에서는 넘기고 다음 실행에 한 번 더
+          summary.statsErrors = (summary.statsErrors ?? 0) + 1;
+        }
+        continue;
+      }
       // 상세: 모든 대상의 1위부터, 그다음 2위… 순서로. 같은 순위 안에서는 섞어서
       // 며칠만 모아도 보스·던전·전문화마다 고르게 쌓인다
       const job = queue
@@ -563,6 +720,13 @@ async function main() {
     writeJson("state/failed.json", failed);
     fs.writeFileSync(p("state/seen.txt"), [...seen].sort().join("\n") + "\n");
     writeJson("state/detail_counts.json", counts);
+    if (cfg.combatantStats) {
+      try { ciApply(); } catch (e) { console.error("스탯 반영 실패: " + e.message); summary.note += " / 스탯 반영 실패"; }
+      writeJson("state/ci_failed.json", ci.failed);
+      summary.statsFights = ci.fights;
+      summary.statsRows = ci.rows;
+      summary.statsPending = ci.pending.size;
+    }
     summary.pointsEnd = w.rl?.pointsSpentThisHour;
     summary.calls = w.calls;
     summary.seconds = Math.round((Date.now() - started) / 1000);
@@ -570,7 +734,7 @@ async function main() {
     summary.targetsRanked = targets.filter((t) => t.lastRankedAt).length;
     summary.targets = targets.length;
     appendLine("data/runs.ndjson", summary);
-    try { writeJson("status.json", buildStatus(cfg, targets, queue, failed, counts, summary)); }
+    try { writeJson("status.json", buildStatus(cfg, targets, queue, failed, counts, summary, cfg.combatantStats ? ciCounts() : {})); }
     catch (e) { console.error("status.json 쓰기 실패: " + e.message); }
     console.log(JSON.stringify(summary, null, 2));
     if (process.env.GITHUB_STEP_SUMMARY) {

@@ -1,90 +1,63 @@
-// 비용 측정용 일회성 스크립트 (수집기와 별개). 데이터를 저장하지 않고 결과만 로그와 실행 요약에 남긴다.
-// 1) 순위 원본(includeCombatantInfo)에 실제 스탯·오라가 있는지 필드 이름만 확인
-// 2) 전투 시작 정보(CombatantInfo)만 받을 때 1건당 포인트와, 스탯·오라가 들어 있는지 확인
+// 확인용 일회성 스크립트 (수집기와 별개, 아무것도 저장하지 않음)
+// 옴니움 장서(룬) 선택 정보가 WCL 공개 API 어디에 있는지 본다
 import fs from "node:fs";
 import path from "node:path";
 
 const API_URL = "https://www.warcraftlogs.com/api/v2/client";
-const RL = "rateLimitData { limitPerHour pointsSpentThisHour pointsResetIn }";
 const RANK_DIR = path.resolve(process.env.RANKINGS_DIR ?? "rankings-repo/rankings");
 const out = [];
 const log = (...a) => { const s = a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" "); console.log(s); out.push(s); };
-
-async function token() {
-  const res = await fetch("https://www.warcraftlogs.com/oauth/token", {
-    method: "POST",
-    headers: { Authorization: "Basic " + Buffer.from(`${process.env.WCL_CLIENT_ID}:${process.env.WCL_CLIENT_SECRET}`).toString("base64"),
-      "Content-Type": "application/x-www-form-urlencoded" },
-    body: "grant_type=client_credentials",
-  });
-  if (!res.ok) throw new Error("토큰 요청 실패 HTTP " + res.status);
-  return (await res.json()).access_token;
-}
-const T = await token();
+const res0 = await fetch("https://www.warcraftlogs.com/oauth/token", {
+  method: "POST",
+  headers: { Authorization: "Basic " + Buffer.from(`${process.env.WCL_CLIENT_ID}:${process.env.WCL_CLIENT_SECRET}`).toString("base64"),
+    "Content-Type": "application/x-www-form-urlencoded" },
+  body: "grant_type=client_credentials",
+});
+const T = (await res0.json()).access_token;
 async function q(query, variables = {}) {
   const res = await fetch(API_URL, { method: "POST", headers: { Authorization: `Bearer ${T}`, "Content-Type": "application/json" },
     body: JSON.stringify({ query, variables }) });
   const b = await res.json();
-  if (b.errors?.length) throw new Error(b.errors.map((e) => e.message).join("; ").slice(0, 200));
+  if (b.errors?.length) throw new Error(b.errors.map((e) => e.message).join("; ").slice(0, 300));
   return b.data;
 }
-const spent = async () => (await q(`{ ${RL} }`)).rateLimitData.pointsSpentThisHour;
-async function measure(label, query, vars) {
-  const before = await spent();
-  const d = await q(query.replace(/}\s*$/, ` ${RL} }`), vars);
-  const after = d.rateLimitData.pointsSpentThisHour;
-  return { d, cost: +(after - before).toFixed(2) };
-}
 
-// RL만 묻는 조회 자체의 비용
-const a0 = await spent(); const a1 = await spent();
-log("RL 조회 비용", +(a1 - a0).toFixed(2), "| 시작 시점 사용", a1);
+// 1) 스키마에서 룬·장서 관련 이름 찾기
+try {
+  const d = await q(`{ __schema { types { name fields { name } } } }`);
+  const hits = [];
+  for (const t of d.__schema.types) {
+    if (/rune|folio|omni|power/i.test(t.name)) hits.push(`type ${t.name}`);
+    for (const f of t.fields ?? []) if (/rune|folio|omni|customPower/i.test(f.name)) hits.push(`${t.name}.${f.name}`);
+  }
+  log("스키마 검색:", hits.length ? hits : "없음");
+} catch (e) { log("스키마 조회 실패:", e.message); }
 
-// 표본: 쐐기 3건, 레이드 3건 (서로 다른 던전·보스의 1위)
+// 2) 전투 시작 정보의 customPowerSet 등 내용 (쐐기 2건, 레이드 1건)
 const files = [];
 (function walk(d) { for (const f of fs.readdirSync(d)) { const p = path.join(d, f); fs.statSync(p).isDirectory() ? walk(p) : files.push(p); } })(RANK_DIR);
-const picks = { mplus: [], raid: [] };
-for (const f of files.sort()) {
+const picks = [];
+for (const kind of ["mplus", "mplus", "raid"]) {
+  const f = files.filter((x) => x.includes(`/${kind}/`))[picks.length * 37 % 100];
   const r = JSON.parse(fs.readFileSync(f, "utf8"));
-  const e = r.rankings.find((x) => x.report?.code && x.report.fightID != null);
-  if (!e || picks[r.kind].length >= 3 || picks[r.kind].some((p) => p.enc === r.encounterId)) continue;
-  picks[r.kind].push({ enc: r.encounterId, code: e.report.code, fid: e.report.fightID, cls: r.classSlug, spec: r.specSlug, diff: r.difficulty });
+  const e = r.rankings.find((x) => x.report?.code);
+  picks.push({ kind, code: e.report.code, fid: e.report.fightID });
 }
-
-// 1) 순위 원본 한 건: 어떤 필드가 오는지
-{
-  const p = picks.raid[0];
-  const { d, cost } = await measure("rank", `query($e:Int!,$c:String!,$s:String!,$df:Int){ worldData { encounter(id:$e) {
-      characterRankings(className:$c, specName:$s, difficulty:$df, includeCombatantInfo:true, page:1) } } }`,
-    { e: p.enc, c: p.cls, s: p.spec, df: p.diff });
-  const r0 = d.worldData.encounter.characterRankings.rankings[0];
-  log("순위 원본 필드:", Object.keys(r0), "| 비용", cost);
-  log("순위 gear[0] 필드:", Object.keys(r0.gear?.[0] ?? {}), "| talents[0] 필드:", Object.keys(r0.talents?.[0] ?? {}));
-  const flat = JSON.stringify(r0);
-  log("순위에 스탯 단어 있음?", ["crit", "haste", "mastery", "versatility", "auras", "stats"].map((k) => `${k}:${flat.toLowerCase().includes(k)}`).join(" "));
-}
-
-// 2) 전투 시작 정보만
-const costs = { events: [], playerDetails: [] };
-for (const kind of ["mplus", "raid"]) {
-  for (const p of picks[kind]) {
-    const ev = await measure("ev", `query($code:String!,$fid:Int!){ reportData { report(code:$code) {
-        events(fightIDs:[$fid], dataType:CombatantInfo, limit:100) { data nextPageTimestamp } } } }`, { code: p.code, fid: p.fid });
-    const data = ev.d.reportData.report.events.data ?? [];
-    costs.events.push({ kind, cost: ev.cost, players: data.length, more: ev.d.reportData.report.events.nextPageTimestamp != null });
-    const pd = await measure("pd", `query($code:String!,$fid:Int!){ reportData { report(code:$code) {
-        playerDetails(fightIDs:[$fid], includeCombatantInfo:true) } } }`, { code: p.code, fid: p.fid });
-    costs.playerDetails.push({ kind, cost: pd.cost });
-    if (kind === "mplus" && p === picks.mplus[0] && data[0]) {
-      const e0 = data[0];
-      log("CombatantInfo 필드:", Object.keys(e0));
-      log("오라 수(사람별):", data.map((x) => x.auras?.length ?? 0));
-      log("첫 사람 오라 이름 예:", (e0.auras ?? []).slice(0, 12).map((a) => a.name ?? a.ability));
-      log("오라 항목 필드:", Object.keys(e0.auras?.[0] ?? {}));
-    }
+const SEEN = [1264426, 1287770, 1287771, 1287772, 1287773, 1287774, 1281559, 1287665, 1287955, 1287425, 1287978, 1280172,
+  1279596, 1279599, 1279603, 1279604, 1279605, 1279614, 1279615, 1279616, 1287555];
+for (const p of picks) {
+  const d = await q(`query($code:String!,$fid:Int!){ reportData { report(code:$code) {
+      events(fightIDs:[$fid], dataType:CombatantInfo, limit:50) { data }
+      masterData { abilities { gameID name } } } } }`, { code: p.code, fid: p.fid });
+  const evs = d.reportData.report.events.data ?? [];
+  const e0 = evs[0] ?? {};
+  log(`[${p.kind}] CombatantInfo 필드:`, Object.keys(e0));
+  for (const k of ["customPowerSet", "secondaryCustomPowerSet", "tertiaryCustomPowerSet", "pvpTalents"]) {
+    log(`[${p.kind}] ${k} 예 (사람 3명):`, evs.slice(0, 3).map((x) => JSON.stringify(x[k] ?? null).slice(0, 300)));
   }
+  const ab = new Map((d.reportData.report.masterData.abilities ?? []).map((a) => [a.gameID, a.name]));
+  log(`[${p.kind}] 주문 이름:`, SEEN.filter((id) => ab.has(id)).map((id) => `${id}=${ab.get(id)}`));
+  const runeLike = [...ab].filter(([, n]) => /rune of|void-touched|unleashed fire|critical power|burning haste|masterful cunning|versatile warrior|overload|residual energy|echoes|lingering|self-mending|void-tainted|lynxlike|critical mass/i.test(n ?? ""));
+  log(`[${p.kind}] 룬 비슷한 이름:`, runeLike.map(([id, n]) => `${id}=${n}`));
 }
-log("CombatantInfo 이벤트 비용:", costs.events);
-log("playerDetails 비용:", costs.playerDetails);
-log("끝 시점 사용", await spent());
 if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, "```\n" + out.join("\n") + "\n```\n");
